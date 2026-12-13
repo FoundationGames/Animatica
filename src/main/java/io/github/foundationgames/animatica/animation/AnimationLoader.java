@@ -3,11 +3,12 @@ package io.github.foundationgames.animatica.animation;
 import io.github.foundationgames.animatica.Animatica;
 import io.github.foundationgames.animatica.util.Flags;
 import io.github.foundationgames.animatica.util.exception.PropertyParseException;
-import net.fabricmc.fabric.api.resource.SimpleSynchronousResourceReloadListener;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.resource.Resource;
-import net.minecraft.resource.ResourceManager;
-import net.minecraft.util.Identifier;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.texture.ExternalTextureProvider;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.packs.resources.Resource;
+import net.minecraft.server.packs.resources.ResourceManager;
+import net.minecraft.server.packs.resources.ResourceManagerReloadListener;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
@@ -18,24 +19,25 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.function.BiConsumer;
 
-public final class AnimationLoader implements SimpleSynchronousResourceReloadListener {
+public final class AnimationLoader implements ResourceManagerReloadListener {
     public static final String[] ANIM_PATHS = {
             "animatica/anim",
             "mcpatcher/anim",
             "optifine/anim"
     };
-    private static final Identifier ID = Animatica.id("animation_storage");
+    public static final Identifier ID = Animatica.id("animation_storage");
 
     public static final AnimationLoader INSTANCE = new AnimationLoader();
 
     private final Map<Identifier, Identifier> animationIds = new HashMap<>();
+    private final Map<Identifier, AnimatedTexture> textures = new HashMap<>();
 
     private AnimationLoader() {
     }
 
     private static void findAllMCPAnimations(ResourceManager manager, BiConsumer<Identifier, Resource> action) {
         for (var path : ANIM_PATHS) {
-            manager.findResources(path, p -> p.getPath().endsWith(".properties")).forEach(action);
+            manager.listResources(path, p -> p.getPath().endsWith(".properties")).forEach(action);
         }
     }
 
@@ -43,14 +45,31 @@ public final class AnimationLoader implements SimpleSynchronousResourceReloadLis
         return animationIds.get(id);
     }
 
-    @Override
-    public Identifier getFabricId() {
-        return ID;
+    /** Advances every animated texture by one game tick. */
+    public void tick() {
+        for (var texture : textures.values()) {
+            texture.tick();
+        }
+    }
+
+    /** Animated textures registered by the last reload, keyed by their "-anim" id. */
+    public Map<Identifier, AnimatedTexture> textures() {
+        return java.util.Collections.unmodifiableMap(textures);
+    }
+
+    private void releaseAll() {
+        var textureManager = Minecraft.getInstance().getTextureManager();
+        for (var entry : textures.entrySet()) {
+            textureManager.release(entry.getKey());
+            entry.getValue().close();
+        }
+        textures.clear();
+        animationIds.clear();
     }
 
     @Override
-    public void reload(ResourceManager manager) {
-        this.animationIds.clear();
+    public void onResourceManagerReload(ResourceManager manager) {
+        releaseAll();
 
         if (!Animatica.CONFIG.animatedTextures) {
             return;
@@ -62,7 +81,7 @@ public final class AnimationLoader implements SimpleSynchronousResourceReloadLis
 
         findAllMCPAnimations(manager, (id, resource) -> {
             try {
-                try (var resourceInputStream = resource.getInputStream()) {
+                try (var resourceInputStream = resource.open()) {
                     var ppt = new Properties();
                     ppt.load(resourceInputStream);
 
@@ -80,9 +99,10 @@ public final class AnimationLoader implements SimpleSynchronousResourceReloadLis
         for (var targetId : animations.keySet()) {
             AnimatedTexture.tryCreate(manager, targetId, animations.get(targetId))
                     .ifPresent(tex -> {
-                        var animId = Identifier.of(targetId.getNamespace(), targetId.getPath() + "-anim");
+                        var animId = Identifier.fromNamespaceAndPath(targetId.getNamespace(), targetId.getPath() + "-anim");
                         this.animationIds.put(targetId, animId);
-                        MinecraftClient.getInstance().getTextureManager().registerTexture(animId, tex);
+                        this.textures.put(animId, tex);
+                        Minecraft.getInstance().getTextureManager().registerProvider(animId, new ExternalTextureProvider(tex, tex::dumpContents));
                     });
         }
 
