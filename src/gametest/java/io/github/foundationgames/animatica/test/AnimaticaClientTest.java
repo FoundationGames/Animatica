@@ -1,7 +1,9 @@
 package io.github.foundationgames.animatica.test;
 
 import io.github.foundationgames.animatica.Animatica;
+import io.github.foundationgames.animatica.animation.AnimatedTexture;
 import io.github.foundationgames.animatica.animation.AnimationLoader;
+import com.mojang.blaze3d.platform.NativeImage;
 import net.fabricmc.fabric.api.client.gametest.v1.FabricClientGameTest;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.fabricmc.fabric.api.client.gametest.v1.context.TestSingleplayerContext;
@@ -79,6 +81,66 @@ public class AnimaticaClientTest implements FabricClientGameTest {
 			System.out.println("[animatica-test] texture animation toggles on the video screen: " + toggles);
 			check(toggles == 1, "the video settings show exactly one texture animation toggle");
 			context.setScreen(() -> null);
+
+			checkPhaseChangeWhileDrawing(context);
+		}
+	}
+
+	/**
+	 * A phase change that happens while the previous frame is still being drawn must still be drawn once that
+	 * frame is done. The crafting table animation only swaps between two static phases, so nothing else forces
+	 * a redraw. The previous frame's draw is held back here until the phase has changed.
+	 */
+	private static void checkPhaseChangeWhileDrawing(ClientGameTestContext context) {
+		Identifier target = Identifier.withDefaultNamespace("textures/gui/container/crafting_table.png");
+		AnimatedTexture texture = context.computeOnClient(mc -> AnimationLoader.INSTANCE.textures().entrySet().stream()
+			.filter(e -> e.getKey().getPath().contains("crafting_table")).map(java.util.Map.Entry::getValue).findFirst().orElse(null));
+		check(texture != null && texture.anims.length == 1, "the crafting table has one swap animation");
+		context.waitFor(mc -> !framePending(texture), 200);
+		java.util.List<Runnable> held = new java.util.ArrayList<>();
+		NativeImage pixels = field(texture, "pixels");
+		boolean scheduled = context.computeOnClient(mc -> {
+			AnimatedTexture.Animation anim = texture.anims[0];
+			// Step to a phase change, holding back the draw it schedules.
+			for (int i = 0; i < 40 && held.isEmpty(); i++)
+				texture.updateAndDraw(pixels, false, held::add);
+			if (held.isEmpty())
+				return false;
+			// Step into the next phase while that frame is still pending.
+			AnimatedTexture.Phase drawn = anim.getCurrentPhase();
+			for (int i = 0; i < 40 && anim.getCurrentPhase() == drawn; i++)
+				texture.updateAndDraw(pixels, false, Runnable::run);
+			// One more frame in the new phase clears its changed flag, so only a remembered redraw can show it.
+			texture.updateAndDraw(pixels, false, Runnable::run);
+			held.forEach(Runnable::run);
+			return true;
+		});
+		check(scheduled, "a frame was scheduled at a phase change");
+		context.waitTicks(3);
+		context.waitFor(mc -> !framePending(texture), 200);
+		boolean current = context.computeOnClient(mc -> {
+			AnimatedTexture.Animation anim = texture.anims[0];
+			int expected = anim.sourceTexture.getPixel(1, anim.getCurrentPhase().v + 1);
+			int shown = pixels.getPixel(anim.targetX + 1, anim.targetY + 1);
+			System.out.println("[animatica-test] after a held frame: shown #" + Integer.toHexString(shown) + ", current phase #" + Integer.toHexString(expected));
+			return shown == expected;
+		});
+		check(current, "a phase change during a pending frame is drawn once that frame finishes");
+	}
+
+	private static boolean framePending(AnimatedTexture texture) {
+		java.util.concurrent.CompletableFuture<?> future = field(texture, "frameWaitingOn");
+		return future != null && !future.isDone();
+	}
+
+	@SuppressWarnings("unchecked")
+	private static <T> T field(AnimatedTexture texture, String name) {
+		try {
+			java.lang.reflect.Field field = AnimatedTexture.class.getDeclaredField(name);
+			field.setAccessible(true);
+			return (T) field.get(texture);
+		} catch (ReflectiveOperationException e) {
+			throw new IllegalStateException(e);
 		}
 	}
 

@@ -46,6 +46,8 @@ public class AnimatedTexture implements TextureHandle, AutoCloseable {
     private final TextureResources gpu;
     private int frame = 0;
     private boolean closed = false;
+    // A frame changed while the previous one was still being drawn or uploaded, so draw again once it is done.
+    private boolean redrawPending = false;
 
     private CompletableFuture<Void> frameWaitingOn = null;
     private CompletableFuture<Void> frameDrawing = null;
@@ -135,9 +137,13 @@ public class AnimatedTexture implements TextureHandle, AutoCloseable {
             }
         }
 
-        if (changed || force) {
-            // Skip if still waiting for a frame to finish
-            if (this.getFrameWaitingOn() == null) {
+        if (changed || force || this.redrawPending) {
+            // Wait for the previous frame, but remember the change: a phase that stays the same for a while
+            // would otherwise never be drawn.
+            if (this.getFrameWaitingOn() != null) {
+                this.redrawPending = true;
+            } else {
+                this.redrawPending = false;
                 // Read each animation's phase now. The animations advance below, before a worker
                 // thread gets to draw this frame.
                 List<DrawStep> steps = new ArrayList<>(anims.length);
