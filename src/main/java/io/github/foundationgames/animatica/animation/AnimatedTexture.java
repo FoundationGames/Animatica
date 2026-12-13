@@ -48,6 +48,9 @@ public class AnimatedTexture implements TextureHandle, AutoCloseable {
     private boolean closed = false;
 
     private CompletableFuture<Void> frameWaitingOn = null;
+    private CompletableFuture<Void> frameDrawing = null;
+
+    private record DrawStep(Animation anim, Phase phase, int phaseFrame) {}
 
     public static Optional<AnimatedTexture> tryCreate(ResourceManager resources, Identifier targetTexId, List<AnimationMeta> anims) {
         try (var contents = TextureContents.load(resources, targetTexId)) {
@@ -135,16 +138,21 @@ public class AnimatedTexture implements TextureHandle, AutoCloseable {
         if (changed || force) {
             // Skip if still waiting for a frame to finish
             if (this.getFrameWaitingOn() == null) {
+                // Read each animation's phase now. The animations advance below, before a worker
+                // thread gets to draw this frame.
+                List<DrawStep> steps = new ArrayList<>(anims.length);
+                for (var anim : anims) {
+                    steps.add(new DrawStep(anim, anim.getCurrentPhase(), anim.getPhaseFrame()));
+                }
                 Runnable draw = () -> {
                     image.copyFrom(this.original);
 
-                    Phase phase;
-                    for (var anim : anims) {
-                        phase = anim.getCurrentPhase();
-                        if (phase instanceof InterpolatedPhase iPhase) {
-                            TextureUtil.blendCopy(anim.sourceTexture, 0, iPhase.prevV, 0, iPhase.v, anim.width, anim.height, image, anim.targetX, anim.targetY, iPhase.blend.getBlend(anim.getPhaseFrame()));
+                    for (var step : steps) {
+                        var anim = step.anim();
+                        if (step.phase() instanceof InterpolatedPhase iPhase) {
+                            TextureUtil.blendCopy(anim.sourceTexture, 0, iPhase.prevV, 0, iPhase.v, anim.width, anim.height, image, anim.targetX, anim.targetY, iPhase.blend.getBlend(step.phaseFrame()));
                         } else {
-                            TextureUtil.copy(anim.sourceTexture, 0, phase.v, anim.width, anim.height, image, anim.targetX, anim.targetY);
+                            TextureUtil.copy(anim.sourceTexture, 0, step.phase().v, anim.width, anim.height, image, anim.targetX, anim.targetY);
                         }
                     }
                 };
@@ -152,8 +160,10 @@ public class AnimatedTexture implements TextureHandle, AutoCloseable {
                     // The first frame is drawn before the GPU texture exists.
                     draw.run();
                 } else {
-                    this.frameWaitingOn = CompletableFuture.runAsync(draw, exec)
-                            .thenRun(() -> Minecraft.getInstance().execute(this::upload));
+                    // The next frame waits for the upload, not just the draw, so it never writes into
+                    // the pixel buffer while the previous frame is still waiting to be uploaded.
+                    this.frameDrawing = CompletableFuture.runAsync(draw, exec);
+                    this.frameWaitingOn = this.frameDrawing.thenRunAsync(this::upload, Minecraft.getInstance());
                 }
             }
         }
@@ -174,8 +184,9 @@ public class AnimatedTexture implements TextureHandle, AutoCloseable {
     public void close() {
         if (this.closed) return;
         this.closed = true;
-        // A frame may still be drawing into the buffers on a worker thread.
-        var pending = this.frameWaitingOn;
+        // A frame may still be drawing into the buffers on a worker thread. Only wait for the draw: the
+        // upload runs on this thread later and does nothing once the texture is closed.
+        var pending = this.frameDrawing;
         if (pending != null) {
             try { pending.join(); } catch (RuntimeException ignored) { }
         }
