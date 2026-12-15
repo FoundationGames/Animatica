@@ -1,15 +1,9 @@
 package io.github.foundationgames.animatica.animation;
 
 import com.google.common.collect.ImmutableList;
+import com.mojang.blaze3d.platform.NativeImage;
 import io.github.foundationgames.animatica.Animatica;
 import io.github.foundationgames.animatica.util.TextureUtil;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.texture.NativeImage;
-import net.minecraft.client.texture.NativeImageBackedTexture;
-import net.minecraft.client.texture.TextureTickListener;
-import net.minecraft.resource.ResourceManager;
-import net.minecraft.util.Identifier;
-import net.minecraft.util.math.MathHelper;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.IOException;
@@ -21,35 +15,90 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Supplier;
+import net.minecraft.client.Minecraft;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.textures.AddressMode;
+import com.mojang.renderpearl.api.textures.FilterMode;
+import com.mojang.renderpearl.api.textures.GpuSampler;
+import com.mojang.renderpearl.api.textures.GpuTextureView;
+import net.minecraft.client.renderer.texture.ExternalTextureProvider;
+import net.minecraft.client.renderer.texture.TextureContents;
+import net.minecraft.client.renderer.texture.TextureHandle;
+import net.minecraft.client.renderer.texture.TextureResources;
+import java.nio.file.Path;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.packs.resources.ResourceManager;
+import io.github.foundationgames.animatica.util.Utilities;
 
-public class AnimatedTexture extends NativeImageBackedTexture implements TextureTickListener {
-    public static final ExecutorService EXECUTORS = Executors.newFixedThreadPool(4);
+/**
+ * A copy of a texture with OptiFine/MCPatcher animations drawn over it. 26.4 removed DynamicTexture
+ * and Tickable, so this owns its GPU texture directly, is handed to the TextureManager through an
+ * {@link ExternalTextureProvider}, and is ticked by {@link AnimationLoader}.
+ */
+public class AnimatedTexture implements TextureHandle, AutoCloseable {
+    // Daemon threads, so an idle pool never keeps the game process alive after the client exits.
+    public static final ExecutorService EXECUTORS = Executors.newFixedThreadPool(4,
+            Thread.ofPlatform().name("Animatica-Frame-", 0).daemon(true).factory());
 
     public final Animation[] anims;
     private final NativeImage original;
+    private final NativeImage pixels;
+    private final TextureResources gpu;
     private int frame = 0;
+    private boolean closed = false;
+    // A frame changed while the previous one was still being drawn or uploaded, so draw again once it is done.
+    private boolean redrawPending = false;
 
     private CompletableFuture<Void> frameWaitingOn = null;
+    private CompletableFuture<Void> frameDrawing = null;
+
+    private record DrawStep(Animation anim, Phase phase, int phaseFrame) {}
 
     public static Optional<AnimatedTexture> tryCreate(ResourceManager resources, Identifier targetTexId, List<AnimationMeta> anims) {
-        try (var targetTexResource = resources.getResourceOrThrow(targetTexId).getInputStream()) {
-            return Optional.of(new AnimatedTexture(targetTexId::toString, resources, anims, NativeImage.read(targetTexResource)));
+        try (var contents = TextureContents.load(resources, targetTexId)) {
+            return Optional.of(new AnimatedTexture(targetTexId::toString, resources, anims, contents));
         } catch (IOException e) { Animatica.LOG.error(e); }
 
         return Optional.empty();
     }
 
-    public AnimatedTexture(Supplier<String> name, ResourceManager resources, List<AnimationMeta> metas, NativeImage image) throws IOException {
-        super(name, image.getWidth(), image.getHeight(), true);
-
+    public AnimatedTexture(Supplier<String> name, ResourceManager resources, List<AnimationMeta> metas, TextureContents contents) throws IOException {
+        NativeImage image = contents.image();
         this.anims = new Animation[metas.size()];
         for (int i = 0; i < metas.size(); i++) {
             this.anims[i] = new Animation(metas.get(i), resources);
         }
-        this.original = image;
+        this.original = new NativeImage(image.getWidth(), image.getHeight(), false);
+        this.original.copyFrom(image);
+        this.pixels = new NativeImage(image.getWidth(), image.getHeight(), false);
 
-        updateAndDraw(this.getImage(), true, MinecraftClient.getInstance());
-        this.upload();
+        // Keep the target texture's own blur and clamp settings from its .png.mcmeta.
+        AddressMode address = contents.clamp() ? AddressMode.CLAMP_TO_EDGE : AddressMode.REPEAT;
+        FilterMode filter = contents.blur() ? FilterMode.LINEAR : FilterMode.NEAREST;
+        GpuSampler sampler = RenderSystem.getSamplerCache().getSampler(address, address, filter, filter, false);
+
+        updateAndDraw(this.pixels, true, Runnable::run);
+        this.gpu = TextureResources.from2dImage(name, this.pixels, sampler);
+    }
+
+    @Override
+    public GpuTextureView textureView() {
+        return this.gpu.textureView();
+    }
+
+    @Override
+    public GpuSampler sampler() {
+        return this.gpu.sampler();
+    }
+
+    public void dumpContents(Identifier id, Path dir) {
+        this.gpu.dumpContents(id, dir);
+    }
+
+    private void upload() {
+        if (!this.closed) {
+            this.pixels.writeToGpuTexture(RenderSystem.getDevice().createCommandEncoder(), this.gpu.texture());
+        }
     }
 
     public boolean canLoop() {
@@ -88,22 +137,40 @@ public class AnimatedTexture extends NativeImageBackedTexture implements Texture
             }
         }
 
-        if (changed || force) {
-            // Skip if still waiting for a frame to finish
-            if (this.getFrameWaitingOn() == null) {
-                this.frameWaitingOn = CompletableFuture.runAsync(() -> {
+        if (changed || force || this.redrawPending) {
+            // Wait for the previous frame, but remember the change: a phase that stays the same for a while
+            // would otherwise never be drawn.
+            if (this.getFrameWaitingOn() != null) {
+                this.redrawPending = true;
+            } else {
+                this.redrawPending = false;
+                // Read each animation's phase now. The animations advance below, before a worker
+                // thread gets to draw this frame.
+                List<DrawStep> steps = new ArrayList<>(anims.length);
+                for (var anim : anims) {
+                    steps.add(new DrawStep(anim, anim.getCurrentPhase(), anim.getPhaseFrame()));
+                }
+                Runnable draw = () -> {
                     image.copyFrom(this.original);
 
-                    Phase phase;
-                    for (var anim : anims) {
-                        phase = anim.getCurrentPhase();
-                        if (phase instanceof InterpolatedPhase iPhase) {
-                            TextureUtil.blendCopy(anim.sourceTexture, 0, iPhase.prevV, 0, iPhase.v, anim.width, anim.height, image, anim.targetX, anim.targetY, iPhase.blend.getBlend(anim.getPhaseFrame()));
+                    for (var step : steps) {
+                        var anim = step.anim();
+                        if (step.phase() instanceof InterpolatedPhase iPhase) {
+                            TextureUtil.blendCopy(anim.sourceTexture, 0, iPhase.prevV, 0, iPhase.v, anim.width, anim.height, image, anim.targetX, anim.targetY, iPhase.blend.getBlend(step.phaseFrame()));
                         } else {
-                            TextureUtil.copy(anim.sourceTexture, 0, phase.v, anim.width, anim.height, image, anim.targetX, anim.targetY);
+                            TextureUtil.copy(anim.sourceTexture, 0, step.phase().v, anim.width, anim.height, image, anim.targetX, anim.targetY);
                         }
                     }
-                }, exec).thenAccept(v -> MinecraftClient.getInstance().execute(this::upload));
+                };
+                if (force) {
+                    // The first frame is drawn before the GPU texture exists.
+                    draw.run();
+                } else {
+                    // The next frame waits for the upload, not just the draw, so it never writes into
+                    // the pixel buffer while the previous frame is still waiting to be uploaded.
+                    this.frameDrawing = CompletableFuture.runAsync(draw, exec);
+                    this.frameWaitingOn = this.frameDrawing.thenRunAsync(this::upload, Minecraft.getInstance());
+                }
             }
         }
 
@@ -113,19 +180,29 @@ public class AnimatedTexture extends NativeImageBackedTexture implements Texture
         frame++;
     }
 
-    @Override
     public void tick() {
-        this.updateAndDraw(this.getImage(), false, EXECUTORS);
+        if (!this.closed) {
+            this.updateAndDraw(this.pixels, false, EXECUTORS);
+        }
     }
 
     @Override
     public void close() {
+        if (this.closed) return;
+        this.closed = true;
+        // A frame may still be drawing into the buffers on a worker thread. Only wait for the draw: the
+        // upload runs on this thread later and does nothing once the texture is closed.
+        var pending = this.frameDrawing;
+        if (pending != null) {
+            try { pending.join(); } catch (RuntimeException ignored) { }
+        }
         for (var anim : anims) {
             anim.close();
         }
 
         this.original.close();
-        super.close();
+        this.pixels.close();
+        this.gpu.close();
     }
 
     // Represents an active animation from an animation meta file; progresses through phases while being drawn
@@ -150,7 +227,7 @@ public class AnimatedTexture extends NativeImageBackedTexture implements Texture
             this.width = meta.width();
             this.height = meta.height();
 
-            try (var source = resources.getResourceOrThrow(meta.source()).getInputStream()) {
+            try (var source = resources.getResourceOrThrow(meta.source()).open()) {
                 this.sourceTexture = NativeImage.read(source);
             }
 
@@ -256,7 +333,7 @@ public class AnimatedTexture extends NativeImageBackedTexture implements Texture
         }
 
         private int getVForFrame(int frame, int textureFrameCount) {
-            return MathHelper.clamp(frame * this.height, 0, (textureFrameCount - 1) * this.height);
+            return Utilities.clamp(frame * this.height, 0, (textureFrameCount - 1) * this.height);
         }
     }
 
